@@ -347,14 +347,17 @@ def update_settings(request: Request, body: SettingsModel, account: str = Query(
 # ===== 自动跟单规则 (V2) =====
 class AutoRuleModel(BaseModel):
     name: str
-    match_kind: str                 # strategy / rule
-    match_id: str
+    match_kind: str                 # strategy / rule / risk
+    match_id: str = ""
     side: str = "buy"
-    size_mode: str = "fixed_amount" # fixed_amount / pct_equity
+    size_mode: str = "fixed_amount" # fixed_amount / pct_equity / position_fraction
     size_value: float
     order_type: str = "next_open"
     cooldown_days: int = 5
     max_positions: int = 0             # 最大同时持仓标的数, 0 不限 (对齐回测口径)
+    require_holding: bool = False      # 买入: 仅已有持仓时触发 (加仓)
+    max_adds: int = 0                  # 买入: 本轮持仓最多触发次数, 0 不限
+    stop_loss_pct: float = 0.0         # risk: 最新价相对持仓均价跌幅阈值 (%)
     enabled: bool = True
 
 

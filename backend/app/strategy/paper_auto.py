@@ -1,7 +1,11 @@
 """自动跟单规则域 — 监控事件触发模拟盘自动下单 (V2)。
 
 规则匹配: 事件 source=="strategy" 且 strategy_id 相等 (跟策略), 或 rule_id 相等
-(跟任意监控规则, 含信号/价格规则)。仓位: 固定金额 或 账户权益百分比。
+(跟任意监控规则, 含信号/价格规则)。仓位: 固定金额、账户权益百分比或持仓比例。
+买入可选「仅已有持仓时触发」(require_holding) 和「本轮持仓最多买入次数」
+(max_adds, 0 = 不限); 卖出可按当前可卖持仓比例 (position_fraction) 精确卖出。
+风控规则 match_kind="risk": 盘中按最新价相对持仓均价跌幅 (stop_loss_pct) 触发卖出,
+不依赖监控事件, 由 quote_service 每轮行情刷新时调用 on_risk_rules。
 冷却: 同规则同 symbol 最近一次自动下单后 N 个交易日内不再触发 (按订单
 created_at 日期判断, 无独立状态文件 — 可由订单列表重放推导)。
 
@@ -47,21 +51,33 @@ def validate_rule(rule: dict) -> None:
     """校验规则字段, 非法抛 ValueError (中文信息)。"""
     if (rule.get("name") or "").strip() == "":
         raise ValueError("规则名称不能为空")
-    if rule.get("match_kind") not in ("strategy", "rule"):
-        raise ValueError(f"match_kind 非法: {rule.get('match_kind')!r} (应为 strategy / rule)")
-    if not (rule.get("match_id") or "").strip():
+    if rule.get("match_kind") not in ("strategy", "rule", "risk"):
+        raise ValueError(f"match_kind 非法: {rule.get('match_kind')!r} (应为 strategy / rule / risk)")
+    if rule.get("match_kind") != "risk" and not (rule.get("match_id") or "").strip():
         raise ValueError("match_id 不能为空")
     if rule.get("side") not in ("buy", "sell", "auto"):
         raise ValueError(f"side 非法: {rule.get('side')!r}")
     if rule.get("side") == "auto" and rule.get("match_kind") != "strategy":
         raise ValueError("side=auto (跟信号方向) 仅支持匹配策略 — 监控规则事件无方向语义")
-    if rule.get("size_mode") not in ("fixed_amount", "pct_equity"):
+    if rule.get("match_kind") == "risk" and rule.get("side") != "sell":
+        raise ValueError("risk (风控止损) 规则仅支持卖出方向 sell")
+    stop_loss_pct = rule.get("stop_loss_pct", 0)
+    if isinstance(stop_loss_pct, bool) or not isinstance(stop_loss_pct, (int, float)) or stop_loss_pct < 0 or stop_loss_pct > 90:
+        raise ValueError("stop_loss_pct 必须在 0 到 90 之间 (%)")
+    if rule.get("match_kind") == "risk" and stop_loss_pct <= 0:
+        raise ValueError("risk (风控止损) 规则必须设置 stop_loss_pct > 0")
+    if rule.get("size_mode") not in ("fixed_amount", "pct_equity", "position_fraction"):
         raise ValueError(f"size_mode 非法: {rule.get('size_mode')!r}")
     value = rule.get("size_value")
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         raise ValueError("size_value 必须是正数")
     if rule.get("size_mode") == "pct_equity" and value > 100:
         raise ValueError("pct_equity 的 size_value 不能超过 100 (%)")
+    if rule.get("size_mode") == "position_fraction":
+        if value > 100:
+            raise ValueError("position_fraction 的 size_value 不能超过 100 (%)")
+        if rule.get("side") != "sell":
+            raise ValueError("position_fraction (持仓比例) 仅支持卖出规则")
     if rule.get("order_type") not in ("market", "next_open", "close"):
         raise ValueError(f"order_type 非法: {rule.get('order_type')!r}")
     cooldown = rule.get("cooldown_days", 0)
@@ -70,6 +86,11 @@ def validate_rule(rule: dict) -> None:
     max_positions = rule.get("max_positions", 0)
     if isinstance(max_positions, bool) or not isinstance(max_positions, int) or max_positions < 0:
         raise ValueError("max_positions 必须是非负整数 (0 = 不限制)")
+    if not isinstance(rule.get("require_holding", False), bool):
+        raise ValueError("require_holding 必须是布尔值")
+    max_adds = rule.get("max_adds", 0)
+    if isinstance(max_adds, bool) or not isinstance(max_adds, int) or max_adds < 0:
+        raise ValueError("max_adds 必须是非负整数 (0 = 不限制)")
 
 
 def normalize_rule(rule: dict) -> dict:
@@ -80,12 +101,18 @@ def normalize_rule(rule: dict) -> dict:
     # 存量规则缺 side 时按 buy 兼容 (原语义), 新建默认 auto。
     if d.get("match_kind") == "strategy":
         d.setdefault("side", "auto")
+    elif d.get("match_kind") == "risk":
+        d.setdefault("side", "sell")
+        d.setdefault("match_id", "stop_loss")
     else:
         d.setdefault("side", "buy")
     d.setdefault("size_mode", "fixed_amount")
     d.setdefault("order_type", "next_open")
     d.setdefault("cooldown_days", 5)
     d.setdefault("max_positions", 0)   # 0 = 不限制 (对齐回测 max_positions 语义)
+    d.setdefault("require_holding", False)
+    d.setdefault("max_adds", 0)        # 0 = 不限制; 仅统计当前持仓周期内本规则买入次数
+    d.setdefault("stop_loss_pct", 0.0)
     d.setdefault("enabled", True)
     d.setdefault("created_at", _now_iso())
     return d
@@ -212,6 +239,62 @@ def _held_qty(data_dir: Path, symbol: str, account_id: str) -> int:
     return int(p["qty"]) if p else 0
 
 
+def _position_opened_date(data_dir: Path, symbol: str, account_id: str) -> str | None:
+    """当前持仓周期的最早建仓日期 (positions lots); 无持仓返回 None。"""
+    p = paper.load_positions(data_dir, account_id).get(symbol)
+    if not p or int(p.get("qty") or 0) <= 0:
+        return None
+    dates = [
+        str(lot.get("date"))
+        for lot in (p.get("lots") or [])
+        if int(lot.get("qty") or 0) > 0 and lot.get("date")
+    ]
+    return min(dates) if dates else None
+
+
+def _rule_buy_count(data_dir: Path, rule: dict, symbol: str, account_id: str) -> int:
+    """本轮持仓周期内本规则已提交 (待成交/已成交) 的买入次数。"""
+    opened = _position_opened_date(data_dir, symbol, account_id)
+    if opened is None:
+        return 0
+    prefix = f"auto:{rule['id']}"
+    count = 0
+    for order in paper.load_orders(data_dir, account_id):
+        if (
+            order.get("source") != prefix
+            or order.get("symbol") != symbol
+            or order.get("side") != "buy"
+            or order.get("status") not in ("pending", "filled")
+        ):
+            continue
+        created = str(order.get("created_at") or "")[:10]
+        if created and created >= opened:
+            count += 1
+    return count
+
+
+def _sell_qty(
+    data_dir: Path, rule: dict, symbol: str, asset_type: str | None,
+    price: float, account_id: str,
+) -> int:
+    """卖出股数: 金额/权益换算封顶可卖余量; position_fraction 按可卖余量比例取整手。"""
+    held = paper.sell_capacity(data_dir, symbol, account_id)
+    if held is None:
+        return 0
+    available, pending_sell = held
+    remaining = available - pending_sell
+    if remaining <= 0:
+        return 0
+    if rule["size_mode"] == "position_fraction":
+        lots = int(remaining // paper.LOT_SIZE)
+        want_lots = int(lots * float(rule["size_value"]) / 100.0)
+        if want_lots == 0 and lots >= 2 and float(rule["size_value"]) > 0:
+            want_lots = 1
+        return min(want_lots * paper.LOT_SIZE, remaining)
+    qty = _sizing_qty(data_dir, rule, price, account_id)
+    return min(qty, remaining if asset_type == "etf" else paper.normalize_qty(remaining))
+
+
 def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.DEFAULT_ACCOUNT_ID) -> list[dict]:
     """监控事件 → 自动下单。返回本次创建的订单列表 (被拒订单只记日志)。
 
@@ -251,6 +334,13 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                 ):
                     continue
                 if side == "buy":
+                    if rule.get("require_holding") and _held_qty(data_dir, symbol, account_id) <= 0:
+                        logger.info("paper auto %s: %s 跳过买入 — 当前无持仓", rule["name"], symbol)
+                        continue
+                    max_adds = int(rule.get("max_adds") or 0)
+                    if max_adds > 0 and _rule_buy_count(data_dir, rule, symbol, account_id) >= max_adds:
+                        logger.info("paper auto %s: %s 跳过买入 — 已达最多买入次数 %d", rule["name"], symbol, max_adds)
+                        continue
                     max_positions = int(rule.get("max_positions", 0))
                     if max_positions > 0:
                         used = _position_slots_used(data_dir, account_id)
@@ -268,14 +358,7 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                         if qty <= 0:
                             continue  # 未持仓, 出场信号无意义
                     else:
-                        qty = _sizing_qty(data_dir, rule, float(price), account_id)
-                        # 金额换算的股数与实际持仓对不上: 以可卖余量封顶, 金额设足够大即清仓
-                        held = paper.sell_capacity(data_dir, symbol, account_id)
-                        if held is None:
-                            continue
-                        available, pending_sell = held
-                        remaining = available - pending_sell
-                        qty = min(qty, remaining if asset_type == "etf" else paper.normalize_qty(remaining))
+                        qty = _sell_qty(data_dir, rule, symbol, asset_type, float(price), account_id)
                 if qty <= 0:
                     logger.info("paper auto %s: %s 金额不足以一手 (价 %s)", rule["name"], symbol, price)
                     continue
@@ -302,6 +385,75 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                     "_rule_strategy_id": rule.get("strategy_id"),
                 })
                 logger.info("paper auto %s: %s 触发 %s %d 股 (%s)", rule["name"], symbol, side, qty, order["id"])
+    return created
+
+
+def on_risk_rules(
+    data_dir: Path,
+    snapshot: dict[str, float],
+    account_id: str = paper.DEFAULT_ACCOUNT_ID,
+    *,
+    quote_times: dict[str, int] | None = None,
+    max_quote_age_ms: int = 90_000,
+) -> list[dict]:
+    """盘中成本价止损规则: 持仓最新价相对持仓均价跌幅达到阈值时触发卖出。
+
+    由 quote_service 在连续竞价行情轮中调用 (与监控同频)。仅使用新鲜行情;
+    quote_times 提供时要求该 symbol 的 quote_ts 在有效期内, 避免陈旧快照误触发。
+    """
+    created: list[dict] = []
+    if not snapshot:
+        return created
+    rules = [
+        rule for rule in load_auto_rules(data_dir, account_id, enabled_only=True)
+        if rule.get("match_kind") == "risk" and float(rule.get("stop_loss_pct") or 0) > 0
+    ]
+    if not rules:
+        return created
+    now_ms = int(cn_now().timestamp() * 1000)
+    with paper.PAPER_LOCK:
+        for rule in rules:
+            positions = paper.load_positions(data_dir, account_id)
+            for symbol, pos in positions.items():
+                if int(pos.get("qty") or 0) <= 0:
+                    continue
+                price = snapshot.get(symbol)
+                if not isinstance(price, (int, float)) or not (price > 0):
+                    continue
+                if quote_times is not None:
+                    stamp = quote_times.get(symbol)
+                    if not isinstance(stamp, (int, float)) or not (0 <= now_ms - int(stamp) <= max_quote_age_ms):
+                        continue
+                avg_cost = float(pos.get("avg_cost") or 0)
+                if avg_cost <= 0:
+                    continue
+                pct = float(rule["stop_loss_pct"]) / 100.0
+                if float(price) > avg_cost * (1.0 - pct):
+                    continue
+                if _in_cooldown(data_dir, rule, symbol, int(rule.get("cooldown_days", 0)), account_id):
+                    continue
+                asset_type = pos.get("asset_type") or "stock"
+                qty = _sell_qty(data_dir, rule, symbol, asset_type, float(price), account_id)
+                if qty <= 0:
+                    logger.info("paper auto %s: %s 止损可卖数量不足", rule["name"], symbol)
+                    continue
+                order, err = paper.create_order(
+                    data_dir, symbol, "sell",
+                    account_id=account_id,
+                    qty=qty,
+                    order_type=rule["order_type"],
+                    asset_type=asset_type,
+                    ref_price=float(price),
+                    source=f"auto:{rule['id']}",
+                )
+                if err:
+                    logger.info("paper auto %s: %s 止损下单被拒: %s", rule["name"], symbol, err)
+                    continue
+                created.append({**order, "_rule_name": rule.get("name")})
+                logger.info(
+                    "paper auto %s: %s 止损触发 (现价 %.3f <= 均价 %.3f 跌幅 %.1f%%) 卖出 %d 股 (%s)",
+                    rule["name"], symbol, float(price), avg_cost, pct * 100, qty, order["id"],
+                )
     return created
 
 

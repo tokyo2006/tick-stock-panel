@@ -1466,16 +1466,22 @@ export interface PaperOrder {
 export interface PaperAutoRule {
   id: string
   name: string
-  match_kind: 'strategy' | 'rule'
+  match_kind: 'strategy' | 'rule' | 'risk'
   match_id: string
   /** auto = 跟随策略信号方向 (入场/进池买入, 出场/移出全平); 仅 match_kind=strategy 支持 */
   side: 'buy' | 'sell' | 'auto'
-  size_mode: 'fixed_amount' | 'pct_equity'
+  size_mode: 'fixed_amount' | 'pct_equity' | 'position_fraction'
   size_value: number
   order_type: 'market' | 'next_open' | 'close'
   cooldown_days: number
   /** 最大同时持仓标的数 (仅约束买入开新仓, 0 = 不限); 对齐回测 max_positions 口径 */
   max_positions?: number
+  /** 买入: 仅已有持仓时触发 (加仓); 卖出规则忽略 */
+  require_holding?: boolean
+  /** 买入: 本轮持仓周期内最多触发次数 (0 = 不限) */
+  max_adds?: number
+  /** 风控止损: 最新价相对持仓均价跌幅阈值 (%) */
+  stop_loss_pct?: number
   enabled: boolean
   created_at: string
 }

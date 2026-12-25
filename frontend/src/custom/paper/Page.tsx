@@ -1057,15 +1057,27 @@ function AutoRulesPanel({ acc }: { acc: string }) {
             <div key={r.id} className="flex items-center gap-2 rounded-btn px-2 py-1.5 text-xs transition-colors hover:bg-elevated/40">
               <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', r.enabled ? 'bg-bear' : 'bg-muted')} />
               <span className="w-28 shrink-0 truncate font-medium">{r.name}</span>
-              <span className="w-20 shrink-0 text-muted">{r.match_kind === 'strategy' ? '跟策略' : '跟规则'}</span>
-              <span className="w-32 shrink-0 truncate font-mono text-[11px] text-muted" title={r.match_id}>{r.match_id}</span>
+              <span className="w-20 shrink-0 text-muted">{r.match_kind === 'strategy' ? '跟策略' : r.match_kind === 'risk' ? '风控止损' : '跟规则'}</span>
+              <span className="w-32 shrink-0 truncate font-mono text-[11px] text-muted" title={r.match_id}>
+                {r.match_kind === 'risk' ? `止损 ${r.stop_loss_pct ?? 0}%` : r.match_id}
+              </span>
               <span className={cn('w-8 shrink-0 font-medium', r.side === 'buy' ? 'text-bull' : r.side === 'sell' ? 'text-bear' : 'text-accent')} title={r.side === 'auto' ? '自动: 入场信号买入 · 出场信号全平' : undefined}>{r.side === 'auto' ? '自动' : r.side === 'buy' ? '买' : '卖'}</span>
               <span className="w-24 shrink-0 font-mono text-[11px] text-muted">
-                {r.size_mode === 'fixed_amount' ? fmtMoney(r.size_value, 0) : `${r.size_value}% 权益`}
+                {r.size_mode === 'fixed_amount'
+                  ? fmtMoney(r.size_value, 0)
+                  : r.size_mode === 'position_fraction'
+                    ? `${r.size_value}% 持仓`
+                    : `${r.size_value}% 权益`}
               </span>
               <span className="w-16 shrink-0 text-[11px] text-muted">{ORDER_TYPE_LABEL[r.order_type]} · 冷却{r.cooldown_days}天</span>
               {r.max_positions != null && r.max_positions > 0 && (
                 <span className="shrink-0 text-[11px] text-muted" title="最大同时持仓标的数 (0 = 不限)">≤{r.max_positions}仓</span>
+              )}
+              {r.require_holding && (
+                <span className="shrink-0 rounded-full bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent" title="仅已有持仓时触发 (加仓)">仅持仓</span>
+              )}
+              {r.max_adds != null && r.max_adds > 0 && (
+                <span className="shrink-0 rounded-full bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent" title="本轮持仓周期最多买入次数">最多{r.max_adds}次</span>
               )}
               <button
                 onClick={() => toggleM.mutate({ id: r.id, enabled: !r.enabled })}
@@ -1087,14 +1099,17 @@ function AutoRulesPanel({ acc }: { acc: string }) {
 
 function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => void; onCancel: () => void }) {
   const [name, setName] = useState('')
-  const [matchKind, setMatchKind] = useState<'strategy' | 'rule'>('strategy')
+  const [matchKind, setMatchKind] = useState<'strategy' | 'rule' | 'risk'>('strategy')
   const [matchId, setMatchId] = useState('')
   const [side, setSide] = useState<'buy' | 'sell' | 'auto'>('auto')
-  const [sizeMode, setSizeMode] = useState<'fixed_amount' | 'pct_equity'>('fixed_amount')
+  const [sizeMode, setSizeMode] = useState<'fixed_amount' | 'pct_equity' | 'position_fraction'>('fixed_amount')
   const [sizeValue, setSizeValue] = useState('10000')
   const [orderType, setOrderType] = useState<'market' | 'next_open' | 'close'>('next_open')
   const [cooldown, setCooldown] = useState('5')
   const [maxPositions, setMaxPositions] = useState('10')
+  const [requireHolding, setRequireHolding] = useState(false)
+  const [maxAdds, setMaxAdds] = useState('0')
+  const [stopLoss, setStopLoss] = useState('8')
   const [msg, setMsg] = useState<string | null>(null)
 
   const m = useMutation({
@@ -1102,20 +1117,25 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
       api.paperAutoRuleCreate({
         name: name.trim(),
         match_kind: matchKind,
-        match_id: matchId.trim(),
-        side,
+        match_id: matchKind === 'risk' ? 'stop_loss' : matchId.trim(),
+        side: matchKind === 'risk' ? 'sell' : side,
         size_mode: sizeMode,
         size_value: Number(sizeValue),
         order_type: orderType,
         cooldown_days: Number(cooldown),
         max_positions: Math.max(0, Math.round(Number(maxPositions) || 0)),
+        require_holding: requireHolding,
+        max_adds: Math.max(0, Math.round(Number(maxAdds) || 0)),
+        stop_loss_pct: matchKind === 'risk' ? Number(stopLoss) : 0,
         enabled: true,
       }, acc),
     onSuccess: onDone,
     onError: e => setMsg(String((e as Error).message)),
   })
 
-  const valid = name.trim() && matchId.trim() && Number(sizeValue) > 0
+  const valid = name.trim() && (matchKind === 'risk' || matchId.trim()) && Number(sizeValue) > 0
+    && (sizeMode !== 'position_fraction' || Number(sizeValue) <= 100)
+    && (matchKind !== 'risk' || (Number(stopLoss) > 0 && Number(stopLoss) <= 90))
 
   // ID 联想: 跟策略 → 策略引擎列表; 跟监控规则 → 监控规则列表。本地按中文名/ID 过滤。
   const strategiesQ = useQuery({
@@ -1132,6 +1152,7 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
   })
   const idQuery = matchId.trim().toLowerCase()
   const idOptions: SuggestOption[] = (() => {
+    if (matchKind === 'risk') return []
     if (matchKind === 'strategy') {
       return selectableStrategies(strategiesQ.data?.presets ?? [], [matchId])
         .filter(s => !idQuery || s.name.toLowerCase().includes(idQuery) || s.id.toLowerCase().includes(idQuery))
@@ -1164,37 +1185,61 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
         <div>
           <label className="text-[11px] text-muted">跟什么</label>
           <div className="mt-1 flex gap-1.5">
-            {(['strategy', 'rule'] as const).map(k => (
-              <button key={k} onClick={() => { setMatchKind(k); setMatchId(''); setSide(s => (k === 'strategy' ? 'auto' : s === 'auto' ? 'buy' : s)) }}
+            {(['strategy', 'rule', 'risk'] as const).map(k => (
+              <button key={k} onClick={() => {
+                setMatchKind(k)
+                if (k === 'strategy') {
+                  setMatchId('')
+                  setSide('auto')
+                  if (sizeMode === 'position_fraction') setSizeMode('pct_equity')
+                } else if (k === 'risk') {
+                  setMatchId('stop_loss'); setSide('sell'); setSizeMode('position_fraction')
+                  setSizeValue('100'); setOrderType('market'); setCooldown('1'); setMaxPositions('0')
+                } else {
+                  setMatchId(''); setSide(s => s === 'auto' ? 'buy' : s)
+                }
+              }}
                 className={cn('flex-1 rounded-btn border py-1 text-[11px] transition-colors',
                   matchKind === k ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border text-muted hover:text-secondary')}>
-                {k === 'strategy' ? '跟策略' : '跟监控规则'}
+                {k === 'strategy' ? '跟策略' : k === 'risk' ? '风控止损' : '跟规则'}
               </button>
             ))}
           </div>
         </div>
-        <div className="md:col-span-2">
-          <label className="text-[11px] text-muted">{matchKind === 'strategy' ? '策略 (输入中文名 / ID 联想, 留空聚焦看全部)' : '监控规则 (输入名称 / ID 联想)'}</label>
-          <SuggestInput
-            value={matchId}
-            onChange={setMatchId}
-            options={idOptions}
-            onSelect={opt => setMatchId(opt.value)}
-            loading={matchKind === 'strategy' ? strategiesQ.isPending : rulesQ.isPending}
-            placeholder={matchKind === 'strategy' ? '如: 前高突破 / sg_...' : '如: 高位放量 / mrule_...'}
-            className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 font-mono text-sm outline-none focus:border-accent/50"
-          />
-        </div>
+        {matchKind === 'risk' ? (
+          <div className="md:col-span-2">
+            <label className="text-[11px] text-muted">止损比例 %（最新价相对持仓均价跌幅达到该值即卖出）</label>
+            <input type="number" min="0.5" max="90" step="0.5" value={stopLoss} onChange={e => setStopLoss(e.target.value)}
+              className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 font-mono text-sm outline-none focus:border-accent/50" />
+          </div>
+        ) : (
+          <div className="md:col-span-2">
+            <label className="text-[11px] text-muted">{matchKind === 'strategy' ? '策略 (输入中文名 / ID 联想, 留空聚焦看全部)' : '监控规则 (输入名称 / ID 联想)'}</label>
+            <SuggestInput
+              value={matchId}
+              onChange={setMatchId}
+              options={idOptions}
+              onSelect={opt => setMatchId(opt.value)}
+              loading={matchKind === 'strategy' ? strategiesQ.isPending : rulesQ.isPending}
+              placeholder={matchKind === 'strategy' ? '如: 前高突破 / sg_...' : '如: 高位放量 / mrule_...'}
+              className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 font-mono text-sm outline-none focus:border-accent/50"
+            />
+          </div>
+        )}
         {matchKind === 'strategy' ? (
           <div className="self-end pb-1.5 text-[10px] leading-4 text-muted">
             入场信号买入 · 出场信号全平
+          </div>
+        ) : matchKind === 'risk' ? (
+          <div className="self-end pb-1.5 text-[10px] leading-4 text-muted">
+            盘中实时检查持仓，触发后自动卖出（默认即时市价）
           </div>
         ) : (
           <div>
             <label className="text-[11px] text-muted">方向</label>
             <div className="mt-1 flex gap-1.5">
               {(['buy', 'sell'] as const).map(sd => (
-                <button key={sd} onClick={() => setSide(sd)}
+                <button key={sd} onClick={() => { setSide(sd); if (sd === 'buy' && sizeMode === 'position_fraction') setSizeMode('pct_equity') }}
                   className={cn('flex-1 whitespace-nowrap rounded-btn border py-1 text-[11px] font-medium transition-colors',
                     side === sd ? (sd === 'buy' ? 'border-bull/50 bg-bull/10 text-bull' : 'border-bear/50 bg-bear/10 text-bear') : 'border-border text-muted')}>
                   {sd === 'buy' ? '买入' : '卖出'}
@@ -1210,10 +1255,16 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
               className={cn('flex-1 rounded-btn border py-1 text-[11px] transition-colors', sizeMode === 'fixed_amount' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border text-muted')}>固定金额</button>
             <button onClick={() => setSizeMode('pct_equity')}
               className={cn('flex-1 rounded-btn border py-1 text-[11px] transition-colors', sizeMode === 'pct_equity' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border text-muted')}>权益 %</button>
+            {side === 'sell' && (
+              <button onClick={() => setSizeMode('position_fraction')}
+                className={cn('flex-1 rounded-btn border py-1 text-[11px] transition-colors', sizeMode === 'position_fraction' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border text-muted')}>持仓比例</button>
+            )}
           </div>
         </div>
         <div>
-          <label className="text-[11px] text-muted">{sizeMode === 'fixed_amount' ? '每笔金额 (元)' : '每笔占权益 %'}</label>
+          <label className="text-[11px] text-muted">
+            {sizeMode === 'fixed_amount' ? '每笔金额 (元)' : sizeMode === 'position_fraction' ? '卖出持仓比例 %（1/3 填 33.34）' : '每笔占权益 %'}
+          </label>
           <input type="number" value={sizeValue} onChange={e => setSizeValue(e.target.value)}
             className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 font-mono text-sm outline-none focus:border-accent/50" />
         </div>
@@ -1239,6 +1290,20 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
           <input type="number" min="0" step="1" value={maxPositions} onChange={e => setMaxPositions(e.target.value)}
             className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 font-mono text-sm outline-none focus:border-accent/50" />
         </div>
+        {side === 'buy' && (
+          <>
+            <label className="flex cursor-pointer items-center gap-2 rounded-btn border border-border bg-base px-3 py-2 text-xs text-secondary">
+              <input type="checkbox" checked={requireHolding} onChange={e => setRequireHolding(e.target.checked)}
+                className="h-4 w-4 shrink-0" />
+              仅已有持仓时触发（加仓）
+            </label>
+            <div>
+              <label className="text-[11px] text-muted" title="本轮持仓周期内本规则最多触发买入次数, 0 = 不限">最多加仓次数 (0 = 不限)</label>
+              <input type="number" min="0" step="1" value={maxAdds} onChange={e => setMaxAdds(e.target.value)}
+                className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 font-mono text-sm outline-none focus:border-accent/50" />
+            </div>
+          </>
+        )}
       </div>
       <div className="mt-3 flex gap-2">
         <button onClick={() => valid && m.mutate()} disabled={!valid || m.isPending}

@@ -78,17 +78,15 @@ npm exec --yes --package=pnpm@9.10.0 -- pnpm exec vitest run src/custom/paper/Pa
 npm exec --yes --package=pnpm@9.10.0 -- pnpm build
 ```
 
-后端测试（使用带依赖的镜像或本机 uv 环境）：
+后端测试（在已安装 dev 依赖的 uv 环境中运行）：
 
 ```bash
-docker run --rm --platform linux/amd64 \
-  -v "$PWD/backend:/repo/backend:ro" -w /repo/backend \
-  -e PYTHONPATH=/repo/backend \
-  tick-stock-panel:0.5.3-amd64 \
-  /app/.venv/bin/python -m pytest tests/test_paper_auto_stateful.py tests/test_paper_auto_max_positions.py tests/test_paper_auto_sell_cap.py
+cd backend
+uv sync --dev
+uv run pytest tests/test_paper_auto_stateful.py tests/test_paper_auto_max_positions.py tests/test_paper_auto_sell_cap.py
 ```
 
-> 如果镜像内没有 pytest，可在本地 Python/uv 环境执行同样命令，或参考测试脚本中的直连函数验证方式。
+> 运行镜像内没有 pytest；如本机没有 uv，可安装 uv 后执行，或按测试脚本逻辑在容器内做直连验证。
 
 ### 3. 推送并构建自定义镜像
 
